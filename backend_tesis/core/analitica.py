@@ -24,6 +24,8 @@ MOSTRAR_DIAGRAMA = "mostró_diagrama"
 OCULTAR_DIAGRAMA = "ocultó_diagrama"
 TOOLTIP = "consultó_tooltip"
 PEGADO = "intentó_pegar_código"
+REANUDO_EXAMEN = "reanudó_examen"         # el alumno salió del examen y volvió a entrar
+COPIA_EXAMEN = "intentó_copiar_examen"   # detalle: "examen=5 intento=12 pregunta=1 id_pregunta=45 caracteres=35"
 GUARDADO = "guardó_código"
 
 CREO_CLASE = "creó_clase"

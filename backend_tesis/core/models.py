@@ -139,6 +139,9 @@ class Usuario(AbstractBaseUser):
     edad = models.PositiveIntegerField(null=True, blank=True)
     nivel_socioeconomico = models.CharField(max_length=20, choices=NIVEL_SOCIOECONOMICO_CHOICES, blank=True, default='')
     semestre = models.PositiveIntegerField(null=True, blank=True)
+    # Grupo escolar (letra del grupo, p. ej. "A"); con el semestre identifica el salón: 3°A.
+    # No confundir con 'grupo' (grupo del estudio). Se pide en el registro y lo puede corregir el administrador.
+    grupo_escolar = models.CharField(max_length=10, blank=True, default='')
 
     # --- GRUPO DEL ESTUDIO (lo asigna el administrador) ---
     # experimental: usa la plataforma completa · control: solo presenta exámenes
@@ -158,6 +161,8 @@ class Usuario(AbstractBaseUser):
     # Django necesita estos flags para saber si el usuario puede entrar
     is_active = models.BooleanField(default=True)
     is_admin = models.BooleanField(default=False)
+    # El administrador le asignó una contraseña temporal: al entrar se le pide cambiarla
+    debe_cambiar_password = models.BooleanField(default=False)
 
     objects = UsuarioManager()
 
@@ -207,11 +212,15 @@ class Examen(models.Model):
     titulo = models.CharField(max_length=255)
     creado_por = models.ForeignKey(Usuario, models.CASCADE, db_column='id_usuario', related_name='examenes_creados')
     fecha_disponible = models.DateTimeField()
+    # Después de esta fecha ya no se puede iniciar (null = sin fecha límite)
+    fecha_limite = models.DateTimeField(null=True, blank=True)
     duracion_minutos = models.IntegerField(default=30)
     activo = models.BooleanField(default=True)
     # pre / post: instrumentos de la tesis (ganancia de Hake) · practica: cualquier otro examen
     TIPO_CHOICES = [('pre', 'Pre-test'), ('post', 'Post-test'), ('practica', 'Práctica')]
     tipo = models.CharField(max_length=10, choices=TIPO_CHOICES, default='practica')
+    # Indicaciones generales: el alumno las ve fijas arriba mientras responde
+    instrucciones = models.TextField(blank=True, default='')
     fecha_creacion = models.DateTimeField(default=timezone.now)
 
     class Meta:
@@ -221,12 +230,39 @@ class Examen(models.Model):
     def __str__(self):
         return f"{self.titulo} - {self.fecha_disponible}"
 
+    def disponible_para(self, usuario):
+        """Sin destinatarios el examen es para todos; con destinatarios, solo para esos semestre-grupo."""
+        destinos = list(self.destinatarios.all())
+        return not destinos or any(
+            d.semestre == usuario.semestre and d.grupo_escolar == (usuario.grupo_escolar or '').upper()
+            for d in destinos)
+
+
+class ExamenGrupo(models.Model):
+    """Semestre y grupo escolar a los que va dirigido un examen."""
+    id = models.BigAutoField(primary_key=True, db_column='id_examen_grupo')
+    examen = models.ForeignKey(Examen, models.CASCADE, db_column='id_examen', related_name='destinatarios')
+    semestre = models.PositiveIntegerField()
+    grupo_escolar = models.CharField(max_length=10)
+
+    class Meta:
+        managed = True
+        db_table = 'tr_examenes_grupos'
+        unique_together = (('examen', 'semestre', 'grupo_escolar'),)
+
+    def __str__(self):
+        return f"{self.examen_id}: {self.semestre}°{self.grupo_escolar}"
+
 
 class Pregunta(models.Model):
     id = models.BigAutoField(primary_key=True, db_column='id_pregunta')
     examen = models.ForeignKey(Examen, models.CASCADE, db_column='id_examen', related_name='preguntas')
     texto = models.TextField()
     orden = models.IntegerField(default=0)
+    # Fragmento de código opcional que acompaña a la pregunta (se muestra con resaltado de sintaxis)
+    LENGUAJES_CODIGO = ('java', 'cpp')
+    codigo = models.TextField(blank=True, default='')
+    lenguaje_codigo = models.CharField(max_length=10, blank=True, default='')
 
     class Meta:
         managed = True

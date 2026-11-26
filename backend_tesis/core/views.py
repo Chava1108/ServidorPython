@@ -13,11 +13,15 @@ from django.contrib.auth.models import update_last_login
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.authtoken.models import Token
 from .compile import compilar_cpp, compilar_java
+from . import uml
+from . import analitica
 from django.utils import timezone
 from django.db import transaction
 from datetime import timedelta
 import re
 from django.views.decorators.csrf import csrf_exempt
+from .grupos_escolares import (examenes_pendientes, guardar_destinatarios, leer_destinatarios, leer_fecha,
+                               normalizar_grupo, normalizar_semestre, validar_fechas)
 
 def _es_grupo_control(id_usuario):
     """El grupo de control del estudio no usa el entorno de programación, solo los exámenes."""
@@ -36,10 +40,18 @@ def register_view(request):
     edad = data.get('edad')
     nivel_socioeconomico = data.get('nivel_socioeconomico', '')
     semestre = data.get('semestre')
+    grupo_escolar = data.get('grupo_escolar', '')
 
     # Validaciones
     if not username or not email or not password or not name:
         return Response({'error': 'Todos los campos obligatorios son requeridos.'}, status=status.HTTP_400_BAD_REQUEST)
+
+    # Semestre y grupo escolar: definen qué exámenes le aparecen al alumno
+    try:
+        semestre = normalizar_semestre(semestre)
+        grupo_escolar = normalizar_grupo(grupo_escolar)
+    except ValueError as e:
+        return Response({'error': str(e)}, status=status.HTTP_400_BAD_REQUEST)
 
     # Validar formato de correo institucional: al + 6 dígitos + @edu.uaa.mx
     if not re.match(r'^al\d{6}@edu\.uaa\.mx$', email, re.IGNORECASE):
@@ -63,8 +75,8 @@ def register_view(request):
             extra['edad'] = int(edad)
         if nivel_socioeconomico:
             extra['nivel_socioeconomico'] = nivel_socioeconomico
-        if semestre:
-            extra['semestre'] = int(semestre)
+        extra['semestre'] = semestre
+        extra['grupo_escolar'] = grupo_escolar
 
         user = Usuario.objects.create_user(
             username=username,
@@ -397,6 +409,33 @@ def get_clases_proyecto(request, id):
     serializer = ClaseSerializer(clases, many=True)
     return Response(serializer.data)
 
+
+@api_view(['GET'])
+def uml_proyecto(request, id):
+    """
+    Clases del proyecto leídas desde su código fuente para dibujarlas como diagrama UML:
+    estereotipo, atributos, métodos con parámetros y relaciones (generaliza / realiza).
+    """
+    try:
+        proyecto = Proyecto.objects.get(pk=id)
+    except Proyecto.DoesNotExist:
+        return Response({"error": "Proyecto no encontrado"}, status=404)
+    lenguaje = proyecto.lenguaje or 'java'
+    resultado = []
+    for clase in Clase.objects.filter(id_proyecto=id).order_by('id'):
+        ruta = _ruta_codigo_segura(clase.path_archivo, proyecto)
+        if not ruta or not os.path.exists(ruta):
+            datos = uml.leer_clase(clase.nombre, '', lenguaje)
+            datos['errores'] = ['No se encontró el archivo de la clase.']
+        else:
+            with open(ruta, 'r', encoding='utf-8', errors='replace') as f:
+                datos = uml.leer_clase(clase.nombre, f.read(), lenguaje)
+        if clase.nombre == 'Main':          # Main solo tiene el punto de entrada
+            datos['errores'] = []
+        datos['id'] = clase.id
+        resultado.append(datos)
+    return Response({"lenguaje": lenguaje, "clases": uml.relacionar(resultado)})
+
 @api_view(['GET'])
 def get_clase_id(request):
     n1 = request.query_params.get('n1') # id_proyecto
@@ -449,6 +488,31 @@ def gestionar_usuarios(request):
     return Response(list(usuarios))
 
 
+@api_view(['POST'])
+@permission_classes([IsAuthenticated])
+def cambiar_password(request):
+    """
+    El usuario con sesión cambia su contraseña (obligatorio después de una contraseña temporal).
+    Payload: { password_actual, password_nueva }
+    """
+    user = request.user
+    actual = request.data.get('password_actual') or ''
+    nueva = request.data.get('password_nueva') or ''
+    if not user.check_password(actual):
+        return Response({'error': 'La contraseña actual no es correcta.'}, status=status.HTTP_400_BAD_REQUEST)
+    if not 8 <= len(nueva) <= 64:
+        return Response({'error': 'La nueva contraseña debe tener entre 8 y 64 caracteres.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+    if nueva == actual:
+        return Response({'error': 'La nueva contraseña debe ser distinta de la temporal.'},
+                        status=status.HTTP_400_BAD_REQUEST)
+    user.set_password(nueva)
+    user.debe_cambiar_password = False
+    user.save(update_fields=['password', 'debe_cambiar_password'])
+    registrar_xapi(user.id, "cambió_contraseña", "Cambio de contraseña desde la plataforma")
+    return Response({'mensaje': 'Contraseña actualizada.'})
+
+
 @api_view(['GET'])
 def usuario_disponible(request):
     """El registro comprueba si un nombre de usuario está libre sin descargar la lista de cuentas."""
@@ -476,6 +540,13 @@ def get_proyecto_individual(request):
 def crear_proyecto(request):
     if _es_grupo_control(request.data.get('id_usr')):
         return Response({"error": "El grupo de control solo presenta exámenes"}, status=403)
+    # Antes de usar la herramienta, el alumno debe contestar los exámenes que tenga pendientes
+    alumno = Usuario.objects.filter(pk=request.data.get('id_usr'), is_admin=False).first()         if str(request.data.get('id_usr') or '').isdigit() else None
+    if alumno:
+        pendientes = list(examenes_pendientes(alumno).values('id', 'titulo', 'fecha_limite'))
+        if pendientes:
+            return Response({"error": f"Antes de crear proyectos contesta el examen «{pendientes[0]['titulo']}».",
+                             "examenes_pendientes": pendientes}, status=403)
     serializer = ProyectoSerializer(data=request.data)
     if serializer.is_valid():
         proyecto_nuevo=serializer.save()
@@ -787,6 +858,8 @@ def login_view(request):
                 'token': token.key,
                 'is_admin': 1 if user.is_admin else 0,
                 'grupo': user.grupo,  # 'control' solo ve los exámenes
+                # Contraseña temporal asignada por el administrador: el frontend pide cambiarla
+                'debe_cambiar_password': user.debe_cambiar_password,
                 'mensaje': 'Login exitoso'
             }, status=status.HTTP_200_OK)
         else:
@@ -854,6 +927,27 @@ def registrar_tooltip(request):
 # ============================================================
 
 @api_view(['POST'])
+def registrar_copia_examen(request):
+    """
+    Registro silencioso: el alumno copió (o cortó) texto de una pregunta durante el examen.
+    Payload: { id_intento, id_pregunta, caracteres }. No se le avisa ni se le impide copiar.
+    """
+    try:
+        intento = IntentoExamen.objects.select_related('examen').get(pk=request.data.get('id_intento'))
+        pregunta = Pregunta.objects.get(pk=request.data.get('id_pregunta'), examen_id=intento.examen_id)
+    except (IntentoExamen.DoesNotExist, Pregunta.DoesNotExist, ValueError, TypeError):
+        return Response({"error": "Intento o pregunta no encontrados"}, status=404)
+    try:
+        caracteres = max(0, int(request.data.get('caracteres') or 0))
+    except (TypeError, ValueError):
+        caracteres = 0
+    registrar_xapi(intento.estudiante_id, analitica.COPIA_EXAMEN,
+                   f"examen={intento.examen_id} intento={intento.id} pregunta={pregunta.orden} "
+                   f"id_pregunta={pregunta.id} caracteres={caracteres} | Examen '{intento.examen.titulo}'")
+    return Response({"msg": "ok"})
+
+
+@api_view(['POST'])
 def crear_examen(request):
     """
     Crea un examen completo con preguntas y opciones en una sola petición.
@@ -862,21 +956,37 @@ def crear_examen(request):
     """
     datos = request.data
     try:
+        destinatarios = leer_destinatarios(datos.get('destinatarios'))
+        fecha_disponible = leer_fecha(datos.get('fecha_disponible'))
+        fecha_limite = leer_fecha(datos.get('fecha_limite'))
+        if fecha_disponible is None:
+            raise ValueError("Indica la fecha en que se abre el examen.")
+        validar_fechas(fecha_disponible, fecha_limite)
+    except ValueError as e:
+        return Response({"error": str(e)}, status=400)
+    try:
         with transaction.atomic():
             creador = Usuario.objects.get(pk=datos['creado_por'])
             examen = Examen.objects.create(
                 titulo=datos['titulo'],
                 creado_por=creador,
-                fecha_disponible=datos['fecha_disponible'],
+                fecha_disponible=fecha_disponible,
+                fecha_limite=fecha_limite,
                 duracion_minutos=datos.get('duracion_minutos', 30),
                 tipo=datos.get('tipo', 'practica') if datos.get('tipo') in ('pre', 'post', 'practica') else 'practica',
+                instrucciones=str(datos.get('instrucciones') or '').strip(),
             )
+            guardar_destinatarios(examen, destinatarios)
 
             for p_data in datos.get('preguntas', []):
+                codigo = str(p_data.get('codigo') or '').rstrip()
                 pregunta = Pregunta.objects.create(
                     examen=examen,
                     texto=p_data['texto'],
                     orden=p_data.get('orden', 0),
+                    codigo=codigo,
+                    lenguaje_codigo=(p_data.get('lenguaje_codigo') if codigo and
+                                     p_data.get('lenguaje_codigo') in Pregunta.LENGUAJES_CODIGO else ''),
                 )
                 for op_data in p_data.get('opciones', []):
                     Opcion.objects.create(
@@ -912,19 +1022,14 @@ def listar_examenes(request):
 @api_view(['GET'])
 def listar_examenes_disponibles(request, id_estudiante):
     """
-    Lista exámenes cuya fecha_disponible ya pasó y que el estudiante NO ha completado.
+    Exámenes que el estudiante debe contestar ahora (ver grupos_escolares.examenes_pendientes):
+    abiertos, antes de su fecha límite, dirigidos a su grupo y sin completar.
     """
-    ahora = timezone.now()
-    examenes_completados = IntentoExamen.objects.filter(
-        estudiante_id=id_estudiante, completado=True
-    ).values_list('examen_id', flat=True)
-
-    examenes = Examen.objects.filter(
-        activo=True,
-        fecha_disponible__lte=ahora
-    ).exclude(id__in=examenes_completados).order_by('-fecha_disponible')
-
-    serializer = ExamenListSerializer(examenes, many=True)
+    try:
+        estudiante = Usuario.objects.get(pk=id_estudiante)
+    except Usuario.DoesNotExist:
+        return Response({"error": "Estudiante no encontrado"}, status=404)
+    serializer = ExamenListSerializer(examenes_pendientes(estudiante), many=True)
     return Response(serializer.data)
 
 
@@ -942,6 +1047,7 @@ def obtener_examen_estudiante(request, id_examen):
     data = {
         "id": examen.id,
         "titulo": examen.titulo,
+        "instrucciones": examen.instrucciones,
         "duracion_minutos": examen.duracion_minutos,
         "fecha_disponible": examen.fecha_disponible,
         "preguntas": []
@@ -952,6 +1058,8 @@ def obtener_examen_estudiante(request, id_examen):
             "id": pregunta.id,
             "texto": pregunta.texto,
             "orden": pregunta.orden,
+            "codigo": pregunta.codigo,
+            "lenguaje_codigo": pregunta.lenguaje_codigo,
             "opciones": []
         }
         for opcion in pregunta.opciones.all():
@@ -966,110 +1074,145 @@ def obtener_examen_estudiante(request, id_examen):
     return Response(data)
 
 
+# El tiempo de cada intento lo lleva el servidor: salir y volver no lo reinicia.
+GRACIA_SEGUNDOS = 60   # tolerancia por la red al guardar o enviar justo al terminar el tiempo
+
+
+def _vence(intento):
+    """Hora en que termina el intento: inicio + duración, sin pasar la fecha límite del examen."""
+    fin = intento.fecha_inicio + timedelta(minutes=intento.examen.duracion_minutos)
+    if intento.examen.fecha_limite:
+        fin = min(fin, intento.examen.fecha_limite)
+    return fin
+
+
+def _en_tiempo(intento, con_gracia=True):
+    limite = _vence(intento) + (timedelta(seconds=GRACIA_SEGUNDOS) if con_gracia else timedelta())
+    return timezone.now() <= limite
+
+
+def _guardar_respuesta(intento, id_pregunta, id_opcion):
+    """Guarda (o cambia) la respuesta de una pregunta del examen. Ignora preguntas u opciones ajenas."""
+    try:
+        pregunta = Pregunta.objects.get(pk=id_pregunta, examen_id=intento.examen_id)
+        opcion = Opcion.objects.get(pk=id_opcion, pregunta=pregunta) if id_opcion else None
+    except (Pregunta.DoesNotExist, Opcion.DoesNotExist, ValueError, TypeError):
+        return False
+    RespuestaEstudiante.objects.update_or_create(
+        intento=intento, pregunta=pregunta,
+        defaults={'opcion_elegida': opcion, 'es_correcta': bool(opcion and opcion.es_correcta)})
+    return True
+
+
+def _calificar(intento, nota=''):
+    """Califica con las respuestas guardadas y cierra el intento."""
+    total = intento.examen.preguntas.count()
+    correctas = intento.respuestas.filter(es_correcta=True, pregunta__examen_id=intento.examen_id).count()
+    intento.calificacion = round(correctas / total * 100, 2) if total else 0
+    intento.completado = True
+    intento.fecha_fin = timezone.now()
+    intento.save()
+    registrar_xapi(intento.estudiante_id, "completó_examen",
+                   f"Examen '{intento.examen.titulo}' | Calificación: {intento.calificacion}% | "
+                   f"Correctas: {correctas}/{total}" + (f" | {nota}" if nota else ''))
+    return {"msg": "Examen calificado", "calificacion": intento.calificacion, "correctas": correctas, "total": total}
+
+
+def _datos_intento(intento):
+    datos = IntentoExamenSerializer(intento).data
+    restante = (_vence(intento) - timezone.now()).total_seconds()
+    datos['tiempo_restante'] = max(0, int(restante))
+    datos['respuestas'] = {str(r.pregunta_id): r.opcion_elegida_id
+                           for r in intento.respuestas.all() if r.opcion_elegida_id}
+    return datos
+
+
 @api_view(['POST'])
 def iniciar_intento_examen(request):
     """
-    Registra que un estudiante inició un examen.
+    Inicia un examen o reanuda el intento en curso con el tiempo que le queda y sus respuestas guardadas.
+    Si al volver el tiempo ya terminó, se califica con lo que alcanzó a guardar.
     Payload: { id_examen, id_estudiante }
     """
-    id_examen = request.data.get('id_examen')
-    id_estudiante = request.data.get('id_estudiante')
-
     try:
-        examen = Examen.objects.get(pk=id_examen, activo=True)
-        estudiante = Usuario.objects.get(pk=id_estudiante)
-    except (Examen.DoesNotExist, Usuario.DoesNotExist):
+        examen = Examen.objects.get(pk=request.data.get('id_examen'), activo=True)
+        estudiante = Usuario.objects.get(pk=request.data.get('id_estudiante'))
+    except (Examen.DoesNotExist, Usuario.DoesNotExist, ValueError, TypeError):
         return Response({"error": "Examen o estudiante no encontrado"}, status=404)
 
-    # Verificar si ya tiene un intento
-    intento_existente = IntentoExamen.objects.filter(
-        examen=examen, estudiante=estudiante
-    ).first()
+    if not examen.disponible_para(estudiante):
+        return Response({"error": "Este examen no está asignado a tu grupo."}, status=403)
 
-    if intento_existente:
-        if intento_existente.completado:
+    intento = IntentoExamen.objects.filter(examen=examen, estudiante=estudiante).first()
+    if intento:
+        if intento.completado:
             return Response({"error": "Ya completaste este examen"}, status=400)
-        serializer = IntentoExamenSerializer(intento_existente)
-        return Response(serializer.data)
+        if not _en_tiempo(intento, con_gracia=False):
+            resultado = _calificar(intento, 'tiempo agotado al volver a entrar')
+            return Response({"error": "El tiempo de este examen ya terminó. Se calificó con las respuestas "
+                                      f"que alcanzaste a guardar: {resultado['calificacion']}%.",
+                             "resultado": resultado}, status=409)
+        registrar_xapi(estudiante.id, "reanudó_examen",
+                       f"Examen '{examen.titulo}' (ID: {examen.id}) · intento {intento.id} · "
+                       f"{intento.respuestas.count()} respuestas guardadas · "
+                       f"{int((_vence(intento) - timezone.now()).total_seconds())} s restantes")
+        return Response(_datos_intento(intento))
 
-    intento = IntentoExamen.objects.create(
-        examen=examen,
-        estudiante=estudiante,
-    )
+    ahora = timezone.now()
+    if examen.fecha_disponible > ahora:
+        return Response({"error": "Este examen todavía no está abierto."}, status=403)
+    if examen.fecha_limite and examen.fecha_limite < ahora:
+        cierre = timezone.localtime(examen.fecha_limite).strftime('%d/%m/%Y %H:%M')
+        return Response({"error": f"Este examen cerró el {cierre}."}, status=403)
 
-    registrar_xapi(
-        id_estudiante,
-        "inició_examen",
-        f"Examen '{examen.titulo}' (ID: {examen.id})"
-    )
+    intento = IntentoExamen.objects.create(examen=examen, estudiante=estudiante)
+    registrar_xapi(estudiante.id, "inició_examen", f"Examen '{examen.titulo}' (ID: {examen.id})")
+    return Response(_datos_intento(intento), status=201)
 
-    serializer = IntentoExamenSerializer(intento)
-    return Response(serializer.data, status=201)
+
+@api_view(['POST'])
+def guardar_respuesta_examen(request):
+    """
+    Guarda una respuesta en cuanto el alumno la elige, para que no se pierda si sale del examen.
+    Payload: { id_intento, id_pregunta, id_opcion }
+    """
+    try:
+        intento = IntentoExamen.objects.select_related('examen').get(pk=request.data.get('id_intento'))
+    except (IntentoExamen.DoesNotExist, ValueError, TypeError):
+        return Response({"error": "Intento no encontrado"}, status=404)
+    if intento.completado:
+        return Response({"error": "Este examen ya fue completado"}, status=400)
+    if not _en_tiempo(intento):
+        resultado = _calificar(intento, 'tiempo agotado')
+        return Response({"error": "Se acabó el tiempo del examen.", "resultado": resultado}, status=409)
+    if not _guardar_respuesta(intento, request.data.get('id_pregunta'), request.data.get('id_opcion')):
+        return Response({"error": "La pregunta u opción no pertenece a este examen"}, status=400)
+    return Response({"msg": "Respuesta guardada"})
 
 
 @api_view(['POST'])
 def enviar_respuestas_examen(request):
     """
-    Recibe las respuestas del estudiante, califica y guarda.
+    Recibe las respuestas finales, las guarda y califica con todas las respuestas del intento.
+    Si llegan después del tiempo (más la tolerancia), se califica solo con lo ya guardado.
     Payload: { id_intento, respuestas: [ { id_pregunta, id_opcion_elegida } ] }
     """
-    id_intento = request.data.get('id_intento')
-    respuestas = request.data.get('respuestas', [])
-
     try:
-        intento = IntentoExamen.objects.get(pk=id_intento)
-    except IntentoExamen.DoesNotExist:
+        intento = IntentoExamen.objects.select_related('examen').get(pk=request.data.get('id_intento'))
+    except (IntentoExamen.DoesNotExist, ValueError, TypeError):
         return Response({"error": "Intento no encontrado"}, status=404)
-
     if intento.completado:
         return Response({"error": "Este examen ya fue completado"}, status=400)
 
-    total_preguntas = intento.examen.preguntas.count()
-    correctas = 0
-
+    nota = ''
     with transaction.atomic():
-        for resp in respuestas:
-            id_pregunta = resp.get('id_pregunta')
-            id_opcion = resp.get('id_opcion_elegida')
-
-            try:
-                pregunta = Pregunta.objects.get(pk=id_pregunta)
-                opcion = Opcion.objects.get(pk=id_opcion) if id_opcion else None
-            except (Pregunta.DoesNotExist, Opcion.DoesNotExist):
-                continue
-
-            es_correcta = opcion.es_correcta if opcion else False
-            if es_correcta:
-                correctas += 1
-
-            RespuestaEstudiante.objects.update_or_create(
-                intento=intento,
-                pregunta=pregunta,
-                defaults={
-                    'opcion_elegida': opcion,
-                    'es_correcta': es_correcta,
-                }
-            )
-
-        calificacion = (correctas / total_preguntas * 100) if total_preguntas > 0 else 0
-        intento.calificacion = round(calificacion, 2)
-        intento.completado = True
-        intento.fecha_fin = timezone.now()
-        intento.save()
-
-    registrar_xapi(
-        intento.estudiante.id,
-        "completó_examen",
-        f"Examen '{intento.examen.titulo}' | Calificación: {intento.calificacion}% | "
-        f"Correctas: {correctas}/{total_preguntas}"
-    )
-
-    return Response({
-        "msg": "Examen calificado",
-        "calificacion": intento.calificacion,
-        "correctas": correctas,
-        "total": total_preguntas,
-    })
+        if _en_tiempo(intento):
+            for resp in request.data.get('respuestas', []) or []:
+                _guardar_respuesta(intento, resp.get('id_pregunta'), resp.get('id_opcion_elegida'))
+        else:
+            nota = 'enviado fuera de tiempo: se calificó solo con las respuestas guardadas'
+        resultado = _calificar(intento, nota)
+    return Response(resultado)
 
 
 @api_view(['GET'])

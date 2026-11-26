@@ -88,7 +88,7 @@ class ExamenListSerializer(serializers.ModelSerializer):
 
     class Meta:
         model = Examen
-        fields = ['id', 'titulo', 'fecha_disponible', 'duracion_minutos', 'activo', 'fecha_creacion', 'creado_por', 'total_preguntas']
+        fields = ['id', 'titulo', 'fecha_disponible', 'fecha_limite', 'duracion_minutos', 'activo', 'fecha_creacion', 'creado_por', 'total_preguntas']
 
     def get_total_preguntas(self, obj):
         return obj.preguntas.count()

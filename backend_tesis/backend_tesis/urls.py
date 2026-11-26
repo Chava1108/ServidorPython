@@ -15,6 +15,7 @@ urlpatterns = [
 
     # --- CLASES ---
     path('api/clasesProyectId/<int:id>', views.get_clases_proyecto),
+    path('api/proyecto/<int:id>/uml', views.uml_proyecto),  # GET: clases leídas del código para la vista UML
     path('api/clasesId', views.get_clase_id),
     path('api/clases', views.crear_clase), # POST (flujo anterior, clase vacía)
     path('api/clases/completa', clases.crear_clase_completa),  # POST: editor UML (vista previa y creación)
@@ -53,6 +54,7 @@ urlpatterns = [
     
     # Estos ya lo tenían, se quedan igual
     path('api/login/', views.login_view, name='login'),
+    path('api/cambiar-password', views.cambiar_password),  # POST con token: {password_actual, password_nueva}
     path('api/logout/', views.logout_view, name='logout'),
     path('api/register/', views.register_view, name='register'),
     path('api/tooltip-log', views.registrar_tooltip),
@@ -65,11 +67,16 @@ urlpatterns = [
     path('api/examenes/<int:id_examen>/estudiante', views.obtener_examen_estudiante),
     path('api/examenes/iniciar', views.iniciar_intento_examen),
     path('api/examenes/enviar', views.enviar_respuestas_examen),
+    path('api/examenes/respuesta', views.guardar_respuesta_examen),  # POST: guarda cada respuesta al elegirla
+    path('api/examenes/copia', views.registrar_copia_examen),  # POST: registro silencioso de copiado
     path('api/examenes/resultados/<int:id_intento>', views.resultados_examen_estudiante),
 
     # --- PANEL DE ADMINISTRACIÓN (token de administrador) ---
     path('api/admin/estudiantes', views_admin.estudiantes),
     path('api/admin/estudiantes/grupo', views_admin.asignar_grupo),
+    path('api/admin/estudiantes/grupo-escolar', views_admin.asignar_grupo_escolar),
+    path('api/admin/estudiantes/password-temporal', views_admin.password_temporal),  # POST {id}
+    path('api/admin/grupos-escolares', views_admin.grupos_escolares),
     path('api/admin/examenes', views_admin.examenes),
     path('api/admin/examenes/<int:id_examen>', views_admin.examen_detalle),
     path('api/admin/examenes/<int:id_examen>/resultados', views_admin.resultados_examen),
